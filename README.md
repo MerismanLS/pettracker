@@ -25,47 +25,53 @@ tests/         # API и тесты слоя хранения
 
 ## Запуск локально
 
-Требуются Python 3.11+, Node.js 18+ и Docker с Docker Compose.
+Требуются Python 3.11+, Node.js 18+ и запущенный Docker Desktop с Docker
+Compose. В PowerShell перейдите в корень проекта (папку с `docker-compose.yml`)
+и выполните команды ниже. PostgreSQL опубликован на порту **5433**, чтобы не
+конфликтовать с локальным PostgreSQL на порту 5432.
 
-1. Создайте и активируйте виртуальное окружение Python, затем установите
-   зависимости:
-   ```bash
-   python -m venv .venv
-   # Windows PowerShell:
-   .venv\Scripts\Activate.ps1
-   # Linux/macOS:
-   source .venv/bin/activate
-   pip install -r requirements.txt
-   ```
-2. Запустите PostgreSQL и дождитесь его готовности:
-   ```bash
-   docker compose up -d --wait db
-   ```
-   По умолчанию используется `postgresql://postgres:postgres@localhost:5433/pet_tracker`.
-   Для другой базы задайте переменную окружения `DATABASE_URL`.
-3. Создайте таблицу и загрузите примеры (41 событие):
-   ```bash
-   python -m backend.pet_tracker.seed
-   ```
-   Скрипт обновляет только записи с ID `seed-*`; пользовательские записи
-   не удаляются. Его можно безопасно запускать повторно.
-4. Установите зависимости и соберите фронтенд:
-   ```bash
-   cd frontend
-   npm install
-   npm run build
-   cd ..
-   ```
-5. Запустите единый сервер приложения:
-   ```bash
-   uvicorn backend.pet_tracker.api.app:app --host 127.0.0.1 --port 8000
-   ```
-   Откройте `http://127.0.0.1:8000`; документация API доступна по
-   `http://127.0.0.1:8000/docs`.
+Создайте виртуальное окружение (только при первом запуске) и установите
+зависимости Python:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Запустите базу и заполните её демонстрационными событиями:
+
+```powershell
+docker compose up -d --wait db
+.\.venv\Scripts\python.exe -m backend.pet_tracker.seed
+```
+
+Seed создаёт 41 событие и безопасен для повторного запуска: он обновляет
+только записи с ID `seed-*`, не удаляя события пользователя.
+
+Установите зависимости фронтенда и соберите приложение:
+
+```powershell
+Push-Location frontend
+npm.cmd install
+npm.cmd run build
+Pop-Location
+```
+
+Запустите сервер из корня проекта:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn backend.pet_tracker.api.app:app --host 127.0.0.1 --port 8000
+```
+
+Откройте `http://127.0.0.1:8000`; документация API доступна по
+`http://127.0.0.1:8000/docs`. Окно PowerShell с сервером оставьте открытым;
+для остановки нажмите `Ctrl+C`. PostgreSQL можно остановить отдельно командой
+`docker compose stop db` — данные в Docker volume сохранятся.
 
 Сборка фронтенда необязательна для разработки: из корня проекта в одном
-терминале запустите `uvicorn backend.pet_tracker.api.app:app --reload --port 8000`,
-в другом из `frontend/` — `npm run dev`.
+терминале запустите
+`.\.venv\Scripts\python.exe -m uvicorn backend.pet_tracker.api.app:app --reload --port 8000`,
+в другом из `frontend/` — `npm.cmd run dev`.
 Vite проксирует `/api` на локальный FastAPI-сервер. `npm run dev:mock`
 запускает клиент с демонстрационным API в памяти; это только режим разработки,
 а не основное хранилище приложения.
