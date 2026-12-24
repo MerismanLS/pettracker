@@ -1,8 +1,31 @@
 // Всё, что связано с датами, собрано здесь.
 // Правило: бэкенд и БД работают в UTC (ISO-строки), а пользователь видит
-// и вводит местное время. Переводом между ними занимается только этот файл.
+// и вводит местное время. Текущее время фронта синхронизируется с часами БД
+// через заголовок X-Server-Time, чтобы расписание и история не расходились.
 
 const pad = (n: number) => String(n).padStart(2, '0');
+const INPUT_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/;
+
+let serverClockOffsetMs = 0;
+
+/** Синхронизирует локальные часы клиента с часами БД (PostgreSQL NOW()). */
+export function syncServerClock(serverIso: string | null | undefined): void {
+  if (!serverIso) return;
+  const serverMs = Date.parse(serverIso);
+  if (!Number.isNaN(serverMs)) {
+    serverClockOffsetMs = serverMs - Date.now();
+  }
+}
+
+/** Текущий момент (мс) по часам БД/сервера */
+export function serverNowMs(): number {
+  return Date.now() + serverClockOffsetMs;
+}
+
+/** Текущий момент (Date) по часам БД/сервера */
+export function serverNow(): Date {
+  return new Date(serverNowMs());
+}
 
 /** ISO (UTC) → значение для <input type="datetime-local">: "2026-12-14T12:30" (местное время) */
 export function isoToInputValue(iso: string): string {
@@ -17,13 +40,35 @@ export function isoToInputValue(iso: string): string {
 /** Значение datetime-local (местное время) → ISO в UTC. Пустая/битая строка → '' (пусть решает бэкенд). */
 export function inputValueToIso(value: string): string {
   if (!value) return '';
-  const d = new Date(value); // строка без часового пояса трактуется как местное время
+  const match = INPUT_DATETIME_RE.exec(value.trim());
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] ? Number(match[6]) : 0;
+    const d = new Date(year, month - 1, day, hour, minute, second, 0);
+    // Проверяем, что календарная дата не «перетекла» (например, 31 февраля → 3 марта)
+    if (
+      d.getFullYear() === year &&
+      d.getMonth() === month - 1 &&
+      d.getDate() === day &&
+      d.getHours() === hour &&
+      d.getMinutes() === minute &&
+      d.getSeconds() === second
+    ) {
+      return d.toISOString();
+    }
+    return value;
+  }
+  const d = new Date(value);
   return Number.isNaN(d.getTime()) ? value : d.toISOString();
 }
 
-/** Текущий момент в формате datetime-local — значение по умолчанию для новой формы */
+/** Текущий момент по часам сервера в формате datetime-local — значение по умолчанию для новой формы */
 export function nowInputValue(): string {
-  return isoToInputValue(new Date().toISOString());
+  return isoToInputValue(serverNow().toISOString());
 }
 
 /** Начало дня 'YYYY-MM-DD' по местному времени → ISO UTC (граница «с» включается) */
@@ -54,7 +99,7 @@ export function dayKey(iso: string): string {
 /** Заголовок дня: «Сегодня», «Завтра», «Вчера» или полная дата */
 export function formatDayHeading(iso: string): string {
   const key = dayKey(iso);
-  const today = new Date();
+  const today = serverNow();
   const shift = (days: number) => dayKey(new Date(today.getFullYear(), today.getMonth(), today.getDate() + days).toISOString());
   if (key === shift(0)) return 'Сегодня';
   if (key === shift(1)) return 'Завтра';
@@ -66,7 +111,7 @@ export function formatDayHeading(iso: string): string {
 const rtf = new Intl.RelativeTimeFormat('ru', { numeric: 'auto' });
 
 /** «через 3 часа», «2 дня назад» — подсказка рядом со временем */
-export function formatRelative(iso: string, now = Date.now()): string {
+export function formatRelative(iso: string, now = serverNowMs()): string {
   const diffSec = Math.round((new Date(iso).getTime() - now) / 1000);
   const abs = Math.abs(diffSec);
   if (abs < 60) return rtf.format(0, 'second');

@@ -1,21 +1,13 @@
-"""Слой доступа к данным (Repository / DAL) для ПитомецТрекер.
-
-Этот файл задаёт контракт между HTTP/API-слоем (`main.py`) и базой данных.
-
-Как подключить Postgres или MongoDB:
-1. Создайте класс (например, `PostgresEventRepository` или `MongoEventRepository`),
-   реализующий 5 методов протокола `EventRepository`.
-2. Верните экземпляр этого класса из функции `create_repository()` ниже.
-3. Все фильтрации (`mode`, `event_type`, `date_from`, `date_to`) и сортировка
-   должны выполняться запросом в БД (параметризованные WHERE + ORDER BY),
-   а не в Python-коде.
-"""
+"""Repository layer: PostgreSQL implementation and in-memory test repository."""
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Literal, Optional, Protocol
+from typing import Literal, Optional, Protocol, cast
+
+from .database import connect
 
 ListMode = Literal["upcoming", "past"]
+_SELECT_COLUMNS = "id, type, event_at, comment, created_at"
 
 
 @dataclass
@@ -30,7 +22,7 @@ class EventRecord:
 
 
 class EventRepository(Protocol):
-    """Контракт репозитория событий для подключения любой БД (Postgres / MongoDB)."""
+    """Contract between the HTTP layer and event storage."""
 
     def list_events(
         self,
@@ -75,9 +67,124 @@ class EventRepository(Protocol):
         """Удалить событие по id. Вернуть True при успехе, False если записи нет."""
         ...
 
+    def get_current_time(self) -> datetime:
+        """Вернуть текущее время хранилища (PostgreSQL NOW() в UTC)."""
+        ...
+
+
+class PostgresEventRepository:
+    """PostgreSQL repository; filtering and ordering stay inside SQL."""
+
+    @staticmethod
+    def _record(row: tuple[object, ...]) -> EventRecord:
+        event_id, event_type, event_at, comment, created_at = row
+        return EventRecord(
+            id=str(event_id),
+            type=str(event_type),
+            event_at=cast(datetime, event_at),
+            comment=str(comment),
+            created_at=cast(datetime, created_at),
+        )
+
+    def list_events(
+        self,
+        *,
+        mode: Optional[ListMode] = None,
+        event_type: Optional[str] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
+    ) -> list[EventRecord]:
+        conditions: list[str] = []
+        params: list[object] = []
+
+        if mode == "upcoming":
+            conditions.append("event_at >= NOW()")
+        elif mode == "past":
+            conditions.append("event_at < NOW()")
+        if event_type is not None:
+            conditions.append("type = %s")
+            params.append(event_type)
+        if date_from is not None:
+            conditions.append("event_at >= %s")
+            params.append(date_from)
+        if date_to is not None:
+            conditions.append("event_at <= %s")
+            params.append(date_to)
+
+        where_clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        order = "DESC" if mode == "past" else "ASC"
+        query = f"SELECT {_SELECT_COLUMNS} FROM events{where_clause} ORDER BY event_at {order}"
+
+        with connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(query, params)
+                return [self._record(row) for row in cursor.fetchall()]
+
+    def get_by_id(self, event_id: str) -> Optional[EventRecord]:
+        with connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT {_SELECT_COLUMNS} FROM events WHERE id = %s",
+                    (event_id,),
+                )
+                row = cursor.fetchone()
+        return self._record(row) if row is not None else None
+
+    def create(self, *, type: str, event_at: datetime, comment: str) -> EventRecord:
+        with connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO events (type, event_at, comment)
+                    VALUES (%s, %s, %s)
+                    RETURNING id, type, event_at, comment, created_at
+                    """,
+                    (type, event_at, comment),
+                )
+                row = cursor.fetchone()
+        return self._record(row)
+
+    def update(
+        self,
+        event_id: str,
+        *,
+        type: str,
+        event_at: datetime,
+        comment: str,
+    ) -> Optional[EventRecord]:
+        with connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE events
+                    SET type = %s, event_at = %s, comment = %s
+                    WHERE id = %s
+                    RETURNING id, type, event_at, comment, created_at
+                    """,
+                    (type, event_at, comment, event_id),
+                )
+                row = cursor.fetchone()
+        return self._record(row) if row is not None else None
+
+    def delete(self, event_id: str) -> bool:
+        with connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM events WHERE id = %s RETURNING id",
+                    (event_id,),
+                )
+                return cursor.fetchone() is not None
+
+    def get_current_time(self) -> datetime:
+        with connect() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT NOW()")
+                row = cursor.fetchone()
+        return cast(datetime, row[0])
+
 
 class InMemoryEventRepository:
-    """Временная заглушка в памяти для разработки фронтенда и API без поднятой БД."""
+    """In-memory repository for API tests that do not need a database."""
 
     def __init__(self, *, seed: bool = True) -> None:
         self._events: list[EventRecord] = []
@@ -168,7 +275,10 @@ class InMemoryEventRepository:
                 return True
         return False
 
+    def get_current_time(self) -> datetime:
+        return datetime.now(timezone.utc)
+
 
 def create_repository() -> EventRepository:
-    """Точка подключения БД: замените реализацию здесь при интеграции с Postgres/MongoDB."""
-    return InMemoryEventRepository()
+    """Create the production repository; tests can inject the in-memory version."""
+    return PostgresEventRepository()

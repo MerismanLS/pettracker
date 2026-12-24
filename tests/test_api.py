@@ -16,18 +16,18 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlencode
 
-from main import app, format_utc_iso, get_repository
-from repository import InMemoryEventRepository
+from backend.pet_tracker.api.app import app, format_utc_iso, get_repository
+from backend.pet_tracker.storage.repository import InMemoryEventRepository
 
 
-def call_asgi(
+def call_asgi_with_headers(
     method: str,
     path: str,
     *,
     query: dict[str, str] | None = None,
     json_body: Any = None,
     raw_body: bytes | None = None,
-) -> tuple[int, Any]:
+) -> tuple[int, Any, dict[str, str]]:
     """Минимальный вызов ASGI-приложения без httpx/внешних зависимостей."""
     body = raw_body if raw_body is not None else (
         json.dumps(json_body).encode("utf-8") if json_body is not None else b""
@@ -52,6 +52,7 @@ def call_asgi(
 
     sent = False
     status_code = 500
+    response_headers: dict[str, str] = {}
     chunks: list[bytes] = []
 
     async def receive() -> dict[str, Any]:
@@ -65,17 +66,37 @@ def call_asgi(
         nonlocal status_code
         if message["type"] == "http.response.start":
             status_code = message["status"]
+            for k, v in message.get("headers", []):
+                response_headers[k.decode("latin-1").lower()] = v.decode("latin-1")
         elif message["type"] == "http.response.body":
             chunks.append(message.get("body", b""))
 
     asyncio.run(app(scope, receive, send))
     raw_resp = b"".join(chunks)
     if not raw_resp:
-        return status_code, None
+        return status_code, None, response_headers
     try:
-        return status_code, json.loads(raw_resp.decode("utf-8"))
+        return status_code, json.loads(raw_resp.decode("utf-8")), response_headers
     except json.JSONDecodeError:
-        return status_code, raw_resp.decode("utf-8")
+        return status_code, raw_resp.decode("utf-8"), response_headers
+
+
+def call_asgi(
+    method: str,
+    path: str,
+    *,
+    query: dict[str, str] | None = None,
+    json_body: Any = None,
+    raw_body: bytes | None = None,
+) -> tuple[int, Any]:
+    status, data, _ = call_asgi_with_headers(
+        method,
+        path,
+        query=query,
+        json_body=json_body,
+        raw_body=raw_body,
+    )
+    return status, data
 
 
 class PetTrackerApiTests(unittest.TestCase):
@@ -232,6 +253,12 @@ class PetTrackerApiTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual([f["field"] for f in err["fields"]], ["to"])
 
+    def test_unknown_type_filter_is_rejected(self) -> None:
+        status, err = call_asgi("GET", "/api/events", query={"type": "sleep"})
+        self.assertEqual(status, 400)
+        self.assertEqual(err["error"], "validation_error")
+        self.assertEqual([field["field"] for field in err["fields"]], ["type"])
+
     def test_timezone_offset_normalized_to_utc(self) -> None:
         status, data = call_asgi(
             "POST",
@@ -257,6 +284,77 @@ class PetTrackerApiTests(unittest.TestCase):
         self.assertEqual(rows[1][0], ev["id"])
         self.assertEqual(rows[1][1], "Прогулка")
         self.assertEqual(rows[1][3], 'Парк, "центральный" вход')
+
+    def test_numeric_timestamp_strings_and_date_only_are_rejected(self) -> None:
+        for bad_date in ("1700000000", "1700000000.5", "2026-12-24", "2026-02-30T12:00:00Z"):
+            status, err = call_asgi(
+                "POST",
+                "/api/events",
+                json_body={"type": "walk", "eventAt": bad_date, "comment": ""},
+            )
+            self.assertEqual(status, 400, bad_date)
+            self.assertEqual(err["error"], "validation_error")
+            self.assertEqual([f["field"] for f in err["fields"]], ["eventAt"])
+
+        status, err = call_asgi("GET", "/api/events", query={"from": "1700000000"})
+        self.assertEqual(status, 400)
+        self.assertEqual([f["field"] for f in err["fields"]], ["from"])
+
+        status, err = call_asgi("GET", "/api/events/export", query={"to": "1700000000"})
+        self.assertEqual(status, 400)
+        self.assertEqual([f["field"] for f in err["fields"]], ["to"])
+
+    def test_extreme_dates_and_nul_bytes_return_400_not_500(self) -> None:
+        for edge_date in ("9999-12-31T23:00:00-05:00", "0001-01-01T00:00:00+05:00"):
+            status, err = call_asgi(
+                "POST",
+                "/api/events",
+                json_body={"type": "walk", "eventAt": edge_date, "comment": ""},
+            )
+            self.assertEqual(status, 400, edge_date)
+            self.assertEqual(err["error"], "validation_error")
+            self.assertEqual([f["field"] for f in err["fields"]], ["eventAt"])
+
+        status, err = call_asgi("GET", "/api/events", query={"from": "9999-12-31T23:00:00-05:00"})
+        self.assertEqual(status, 400)
+        self.assertEqual([f["field"] for f in err["fields"]], ["from"])
+
+        status, err = call_asgi(
+            "POST",
+            "/api/events",
+            json_body={"type": "walk", "eventAt": "2027-01-10T12:30:00Z", "comment": "bad\x00comment"},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual([f["field"] for f in err["fields"]], ["comment"])
+
+        status, err = call_asgi("GET", "/api/events/bad\x00id")
+        self.assertEqual(status, 400)
+        self.assertEqual(err["error"], "validation_error")
+
+    def test_server_time_header_returned_for_clock_sync(self) -> None:
+        status, _, headers = call_asgi_with_headers("GET", "/api/events", query={"mode": "upcoming"})
+        self.assertEqual(status, 200)
+        self.assertIn("x-server-time", headers)
+        self.assertTrue(headers["x-server-time"].endswith("Z"))
+
+        status, ev, headers = call_asgi_with_headers(
+            "POST",
+            "/api/events",
+            json_body={"type": "feeding", "eventAt": "2027-01-10T12:30:45.123Z", "comment": "До правки"},
+        )
+        self.assertEqual(status, 201)
+        self.assertIn("x-server-time", headers)
+
+        # Редактирование комментария с сохранением исходного eventAt не меняет секунды/миллисекунды
+        status, updated, headers = call_asgi_with_headers(
+            "PUT",
+            f"/api/events/{ev['id']}",
+            json_body={"type": ev["type"], "eventAt": ev["eventAt"], "comment": "После правки"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["eventAt"], "2027-01-10T12:30:45.123Z")
+        self.assertEqual(updated["comment"], "После правки")
+        self.assertIn("x-server-time", headers)
 
 
 if __name__ == "__main__":

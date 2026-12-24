@@ -1,62 +1,85 @@
 # ПитомецТрекер
 
-Веб-приложение для учёта событий ухода за питомцем (кормление, прогулки, визиты к ветеринару) с автоматическим разделением на **Расписание** и **Историю**.
+Веб-приложение для записи ухода за питомцем: кормления, прогулки и визиты
+к ветеринару. События автоматически показываются в **Расписании** или
+**Истории** по дате и времени. Приложение однопользовательское; авторизация
+намеренно не входит в объём проекта.
 
-> Приложение однопользовательское — авторизация сознательно не входит в скоуп (по ТЗ).
+## Архитектура
 
-## Структура репозитория
+Клиент React + TypeScript (`frontend/`) вызывает REST API FastAPI. Python-код
+сгруппирован в `backend/pet_tracker/`: HTTP-приложение находится в `api/`,
+репозиторий и настройка PostgreSQL — в `storage/`, схема и seed-скрипт — рядом
+с пакетом. В `ARCHITECTURE.md` описаны слои, схема данных, API и диаграмма
+потока запроса.
 
-- `main.py` — HTTP/API-слой на FastAPI (эндпоинты `/api/*`, валидация Pydantic, раздача собранного фронтенда).
-- `repository.py` — контракт слоя доступа к данным (`EventRepository`) и временная in-memory заглушка до подключения Postgres/MongoDB.
-- `frontend/` — клиентское приложение (React + TypeScript + Vite).
-- `tests/test_api.py` — контрактные автотесты REST API (проверки №1–№6 из ТЗ).
-- `ARCHITECTURE.md` — описание архитектуры, контракта API, схемы данных и mermaid-диаграмма потока данных.
+```text
+backend/pet_tracker/
+├── api/       # FastAPI и REST endpoints
+├── storage/   # подключение к PostgreSQL и репозитории
+├── schema.sql
+└── seed.py
+frontend/src/  # страницы, компоненты, API-клиент и хуки React
+tests/         # API и тесты слоя хранения
+```
 
-## Быстрый запуск (единый сервер)
+## Запуск локально
 
-Требуются Python 3.11+ и Node.js 18+.
+Требуются Python 3.11+, Node.js 18+ и запущенный Docker Desktop с Docker
+Compose. В PowerShell перейдите в корень проекта (папку с `docker-compose.yml`)
+и выполните команды ниже. PostgreSQL опубликован на порту **5433**, чтобы не
+конфликтовать с локальным PostgreSQL на порту 5432.
 
-1. **Установите зависимости бэкенда:**
-   ```bash
-   pip install -r requirements.txt
-   ```
-2. **Поднимите БД и выполните seed-скрипт** *(добавляется командой БД при интеграции Postgres/MongoDB; без БД используется встроенная заглушка `InMemoryEventRepository`)*.
-3. **Соберите фронтенд:**
-   ```bash
-   cd frontend
-   npm install
-   npm run build
-   cd ..
-   ```
-4. **Запустите сервер:**
-   ```bash
-   uvicorn main:app --host 127.0.0.1 --port 8000
-   ```
-5. Откройте в браузере: `http://127.0.0.1:8000` (документация API: `http://127.0.0.1:8000/docs`).
+Создайте виртуальное окружение (только при первом запуске) и установите
+зависимости Python:
 
-## Режим разработки
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
 
-- Терминал 1 (API-слой):
-  ```bash
-  uvicorn main:app --reload --port 8000
-  ```
-- Терминал 2 (фронтенд с hot-reload и проксированием `/api` → `:8000`):
-  ```bash
-  cd frontend
-  npm run dev
-  ```
-- Запуск фронтенда без бэкенда (на моке в памяти браузера):
-  ```bash
-  cd frontend
-  npm run dev:mock
-  ```
+Запустите базу и заполните её демонстрационными событиями:
 
-## Проверка тестами и типами
+```powershell
+docker compose up -d --wait db
+.\.venv\Scripts\python.exe -m backend.pet_tracker.seed
+```
+
+Seed создаёт 41 событие и безопасен для повторного запуска: он обновляет
+только записи с ID `seed-*`, не удаляя события пользователя.
+
+Установите зависимости фронтенда и соберите приложение:
+
+```powershell
+Push-Location frontend
+npm.cmd install
+npm.cmd run build
+Pop-Location
+```
+
+Запустите сервер из корня проекта:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn backend.pet_tracker.api.app:app --host 127.0.0.1 --port 8000
+```
+
+Откройте `http://127.0.0.1:8000`; документация API доступна по
+`http://127.0.0.1:8000/docs`. Окно PowerShell с сервером оставьте открытым;
+для остановки нажмите `Ctrl+C`. PostgreSQL можно остановить отдельно командой
+`docker compose stop db` — данные в Docker volume сохранятся.
+
+Сборка фронтенда необязательна для разработки: из корня проекта в одном
+терминале запустите
+`.\.venv\Scripts\python.exe -m uvicorn backend.pet_tracker.api.app:app --reload --port 8000`,
+в другом из `frontend/` — `npm.cmd run dev`.
+Vite проксирует `/api` на локальный FastAPI-сервер. `npm run dev:mock`
+запускает клиент с демонстрационным API в памяти; это только режим разработки,
+а не основное хранилище приложения.
+
+## Проверки
 
 ```bash
-# Автотесты API (работают без дополнительных пакетов)
 python -m unittest discover -s tests -v
-
-# Проверка типов TypeScript
-cd frontend && npm run typecheck
+cd frontend
+npm run typecheck
 ```

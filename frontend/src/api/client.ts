@@ -2,6 +2,7 @@
 // Он знает про JSON, коды ответа и формат ошибок — и больше ни про что.
 
 import type { ApiErrorBody } from '../types';
+import { syncServerClock } from '../utils/datetime';
 
 /** Ошибка API. Компоненты различают её по status (400 / 404 / 0 = сеть). */
 export class ApiError extends Error {
@@ -58,6 +59,8 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     if (e instanceof DOMException && e.name === 'AbortError') throw e;
     throw new ApiError(0, undefined, 'Нет связи с сервером. Запущен ли бэкенд?');
   }
+
+  syncServerClock(res.headers.get('X-Server-Time'));
 
   if (res.status === 204) return undefined as T;
 

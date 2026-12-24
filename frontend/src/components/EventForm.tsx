@@ -23,8 +23,9 @@ interface Props {
  */
 export function EventForm({ initial, submitLabel, onSubmit, onCancel }: Props) {
   const { types, loading: typesLoading } = useEventTypes();
+  const initialInputValue = initial ? isoToInputValue(initial.eventAt) : '';
   const [type, setType] = useState(initial?.type ?? '');
-  const [eventAt, setEventAt] = useState(initial ? isoToInputValue(initial.eventAt) : nowInputValue());
+  const [eventAt, setEventAt] = useState(initial ? initialInputValue : nowInputValue());
   const [comment, setComment] = useState(initial?.comment ?? '');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
@@ -36,7 +37,10 @@ export function EventForm({ initial, submitLabel, onSubmit, onCancel }: Props) {
     setFieldErrors({});
     setFormError(null);
     try {
-      await onSubmit({ type, eventAt: inputValueToIso(eventAt), comment });
+      // Если при редактировании поле даты-времени не менялось, сохраняем исходный
+      // eventAt с точностью до миллисекунд (input datetime-local не показывает секунды).
+      const nextEventAt = initial && eventAt === initialInputValue ? initial.eventAt : inputValueToIso(eventAt);
+      await onSubmit({ type, eventAt: nextEventAt, comment });
     } catch (err) {
       if (err instanceof ApiError && err.isValidation) {
         const byField = err.fieldErrors;
